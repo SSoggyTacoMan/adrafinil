@@ -15,7 +15,7 @@ permissions:
 jobs:
   lint:
     name: Swift (format + lint)
-    runs-on: macos-26
+    runs-on: macos-latest
     # Pinned: each SwiftFormat release turns on new default rules, so an unpinned CI goes red
     # on a tree that is clean locally. The runner image ships its own Homebrew swiftformat
     # ahead of /usr/local/bin, so the pinned binaries go first on PATH and are checked.
@@ -49,7 +49,7 @@ jobs:
 
   test:
     name: Shared package tests
-    runs-on: macos-26
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
       - name: Select latest Xcode
@@ -59,7 +59,7 @@ jobs:
 
   build:
     name: App build (headless, unsigned)
-    runs-on: macos-26
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
       - name: Select latest Xcode
