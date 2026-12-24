@@ -78,7 +78,7 @@ public struct FreeMilkHoldPolicy: Sendable {
         now: Date = Date(),
     ) -> [Action] {
         let working = Dictionary(
-            sessions.filter { $0.isActive(at: now) }.map { (FreeMilkHold.key(for: $0.id), $0) },
+            sessions.filter(\.isWorking).map { (FreeMilkHold.key(for: $0.id), $0) },
             uniquingKeysWith: { first, _ in first },
         )
         // A hold that vanished while its chat is still working was released outside this policy

@@ -60,12 +60,8 @@ private enum FreeMilkSessionLoader {
         let dir = "\(chatsRoot)/\(id)"
         var isDirectory: ObjCBool = false
         guard fm.fileExists(atPath: dir, isDirectory: &isDirectory), isDirectory.boolValue else { return nil }
-        let path = "\(dir)/resumable.json"
-        // Stamp before reading: a write landing in between leaves the older time, and its own
-        // event re-reads the chat.
-        let modifiedAt = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
-        return FreeMilkSession.parse(data, id: id, modifiedAt: modifiedAt)
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: "\(dir)/resumable.json")) else { return nil }
+        return FreeMilkSession.parse(data, id: id)
     }
 }
 
@@ -167,20 +163,12 @@ final class FreeMilkMonitor {
     private func updateTimer(held: Bool) {
         if held, timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
-                Task { @MainActor in await self?.sweep() }
+                Task { @MainActor in self?.scheduleEvaluate() }
             }
         } else if !held, let timer {
             timer.invalidate()
             self.timer = nil
         }
-    }
-
-    /// Re-reads the held chats before evaluating, so a write the stream missed (during a rebuild,
-    /// say) is seen before the chat's age is judged.
-    private func sweep() async {
-        let assertions = await assertionSource?() ?? []
-        dirtyChats.formUnion(assertions.compactMap { FreeMilkHold.sessionID(fromKey: $0.key) })
-        scheduleEvaluate()
     }
 
     private func scheduleEvaluate() {
