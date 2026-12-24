@@ -52,7 +52,7 @@ public enum FreeMilkHold {
 public struct FreeMilkHoldPolicy: Sendable {
     public enum Action: Equatable, Sendable {
         case acquire(FreeMilkSession, Assertion)
-        case release(String)
+        case release(String, ReleaseCause)
         case refresh(String)
     }
 
@@ -78,19 +78,23 @@ public struct FreeMilkHoldPolicy: Sendable {
         now: Date = Date(),
     ) -> [Action] {
         let working = Dictionary(
-            sessions.filter(\.isWorking).map { (FreeMilkHold.key(for: $0.id), $0) },
+            sessions.filter { $0.isActive(at: now) }.map { (FreeMilkHold.key(for: $0.id), $0) },
             uniquingKeysWith: { first, _ in first },
         )
         // A hold that vanished while its chat is still working was released outside this policy
-        // (the menu row, or force release): keep it off until the chat goes idle. A vanished hold
-        // for an idle chat is simply the end of the turn — its next turn is free to acquire.
+        // (the menu row, force release, or an idle/backstop sweep): keep it off until the chat goes
+        // idle. A vanished hold for an idle chat is simply the end of the turn — its next turn is
+        // free to acquire.
         let live = pid > 0 && !disabled
         let wanted = live ? Set(working.keys) : []
         suppressed = suppressed.intersection(wanted)
 
         var actions: [Action] = []
+        // A chat going idle is the turn finishing; turning tracking off or FreeMilk going away is
+        // the user's doing (or the app's), not a completed turn.
+        let releaseCause: ReleaseCause = live ? .workComplete : .userAction
         for key in held.sorted() where !wanted.contains(key) {
-            actions.append(.release(key))
+            actions.append(.release(key, releaseCause))
         }
         guard live else { return actions }
 

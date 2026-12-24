@@ -1,34 +1,120 @@
 import AdrafinilShared
+import CoreServices
 import Darwin
 import Foundation
 import OSLog
 
+private enum FreeMilkSessionRefresh: Sendable {
+    case full(chatsRoot: String)
+    case incremental(chatsRoot: String, ids: Set<String>)
+}
+
+private struct FreeMilkSessionUpdate: Sendable {
+    let full: [String: FreeMilkSession]?
+    let changed: [String: FreeMilkSession]
+    let removed: [String]
+
+    init(
+        full: [String: FreeMilkSession]? = nil,
+        changed: [String: FreeMilkSession] = [:],
+        removed: [String] = [],
+    ) {
+        self.full = full
+        self.changed = changed
+        self.removed = removed
+    }
+}
+
+/// Reads and parses FreeMilk's state files off the main actor — each `resumable.json` can be
+/// several megabytes of conversation history, so parsing them on the daemon's MainActor would
+/// stall IPC and status updates.
+private enum FreeMilkSessionLoader {
+    static func load(_ request: FreeMilkSessionRefresh) -> FreeMilkSessionUpdate {
+        switch request {
+        case let .full(chatsRoot):
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: chatsRoot)) ?? []
+            var full: [String: FreeMilkSession] = [:]
+            for name in names {
+                if let session = readSession(id: name, chatsRoot: chatsRoot) {
+                    full[name] = session
+                }
+            }
+            return FreeMilkSessionUpdate(full: full)
+        case let .incremental(chatsRoot, ids):
+            var changed: [String: FreeMilkSession] = [:]
+            var removed: [String] = []
+            for id in ids {
+                if let session = readSession(id: id, chatsRoot: chatsRoot) {
+                    changed[id] = session
+                } else {
+                    removed.append(id)
+                }
+            }
+            return FreeMilkSessionUpdate(changed: changed, removed: removed)
+        }
+    }
+
+    private static func readSession(id: String, chatsRoot: String) -> FreeMilkSession? {
+        guard id != ".", id != ".." else { return nil }
+        let fm = FileManager.default
+        let dir = "\(chatsRoot)/\(id)"
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: dir, isDirectory: &isDirectory), isDirectory.boolValue else { return nil }
+        let path = "\(dir)/resumable.json"
+        // Stamp before reading: a write landing in between leaves the older time, and its own
+        // event re-reads the chat.
+        let modifiedAt = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        return FreeMilkSession.parse(data, id: id, modifiedAt: modifiedAt)
+    }
+}
+
 /// Watches FreeMilk's per-chat state files because FreeMilk has no hook system for the CLI to
 /// install into. FreeMilk (`ai.milq.mobile`) writes `resumable.json` under
-/// `~/Library/Application Support/FreeMilk/PCChats/<chat>/` while a turn runs. A kqueue watch on
-/// the chats directory, its chat directories and each `resumable.json` wakes the daemon only when
-/// FreeMilk writes — no timer while the daemon is idle. While any chat is working a
-/// `free-milk:<chat>` hold follows the FreeMilk process; once every chat is back at its prompt the
-/// hold releases. A light sweep runs only while a FreeMilk hold is held, refreshing the activity
-/// stamp so the daemon's CPU-idle net cannot release it mid-turn (the app can be quiet while a
-/// model request is in flight).
+/// `~/Library/Application Support/FreeMilk/PCChats/<chat>/` while a turn runs. One file-level
+/// FSEvents stream on `PCChats` wakes the daemon only when FreeMilk writes, and only the chats
+/// whose paths changed are re-read — no per-chat file descriptors and no timer while the daemon is
+/// idle. Until FreeMilk is installed the stream watches the application install folders for
+/// `FreeMilk.app`; once it is installed but has not created its support folder yet, the stream
+/// watches `~/Library/Application Support` so tracking begins as soon as the folder appears.
+///
+/// While any chat is working a `free-milk:<chat>` hold follows the FreeMilk process; once every
+/// chat is back at its prompt the hold releases. A light sweep runs only while a FreeMilk hold is
+/// held, refreshing the activity stamp so the daemon's CPU-idle net cannot release it mid-turn
+/// (the app can be quiet while a model request is in flight).
 @MainActor
 final class FreeMilkMonitor {
     private let log = Logger(subsystem: AdrafinilConstants.daemonBundleID, category: "FreeMilkMonitor")
 
     var assertionSource: (() async -> [Assertion])?
-    var onAcquire: ((Assertion) async -> Void)?
-    var onRelease: ((String) async -> Void)?
+    /// Returns whether the daemon accepted the acquire (it refuses while paused or cutout-latched).
+    var onAcquire: ((Assertion) async -> Bool)?
+    var onRelease: ((String, ReleaseCause) async -> Void)?
     var onRefresh: ((String) async -> Void)?
 
     private var policy = FreeMilkHoldPolicy()
     private var timer: Timer?
-    private var checkScheduled = false
+    private var pidCache = FreeMilkPIDCache()
+    private var evaluationGate = FreeMilkEvaluationGate()
 
-    private var rootWatchPath: String?
-    private var rootWatch: WatchHandle?
-    private var dirWatches: [String: WatchHandle] = [:]
-    private var fileWatches: [String: WatchHandle] = [:]
+    private var stream: FSEventStreamRef?
+    private var watchTarget: FreeMilkWatchTarget?
+    private var watchIdentity: [WatchIdentity] = []
+    private var streamNeedsRebuild = false
+    private var watchRetryScheduled = false
+
+    /// Last parsed state per chat id, plus the dirty set accumulated from FSEvents. A normal event
+    /// re-reads only its chat's `resumable.json`; a full rescan runs on start, a watch-root switch,
+    /// or dropped/root-changed events.
+    private var sessions: [String: FreeMilkSession] = [:]
+    private var dirtyChats: Set<String> = []
+    private var needsFullRescan = true
+
+    private struct WatchIdentity: Equatable {
+        let path: String
+        let dev: dev_t
+        let ino: ino_t
+    }
 
     private var home: String {
         NSHomeDirectory()
@@ -42,19 +128,29 @@ final class FreeMilkMonitor {
         "\(supportRoot)/PCChats"
     }
 
-    /// One kqueue vnode watch and the identity of the file/directory it was opened on, so a watch
-    /// whose path was atomically replaced can be detected and re-armed.
-    private struct WatchHandle {
-        let source: DispatchSourceFileSystemObject
-        let dev: dev_t
-        let ino: ino_t
+    private var applicationSupportRoot: String {
+        "\(home)/Library/Application Support"
     }
 
-    /// The monitor only wakes on file events. Run an initial evaluation so a daemon restart in the
-    /// middle of a working FreeMilk chat picks the hold straight back up.
+    private var installedAppPaths: [String] {
+        ["/Applications/FreeMilk.app", "\(home)/Applications/FreeMilk.app"]
+    }
+
+    private var applicationRoots: [String] {
+        ["/Applications", "\(home)/Applications"].filter { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// Run an initial evaluation so a daemon restart in the middle of a working FreeMilk chat picks
+    /// the hold straight back up.
     func start() {
-        syncWatches()
-        Task { @MainActor [weak self] in await self?.evaluate() }
+        syncWatchTarget()
+        scheduleEvaluate()
+    }
+
+    /// Re-evaluates soon for daemon state changes the filesystem cannot signal — resuming,
+    /// reloading settings (including the tracking toggle), or clearing a cutout latch.
+    func refresh() {
+        scheduleEvaluate()
     }
 
     /// Records a FreeMilk key the user released themselves (menu row, force release). The policy
@@ -71,7 +167,7 @@ final class FreeMilkMonitor {
     private func updateTimer(held: Bool) {
         if held, timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
-                Task { @MainActor in await self?.evaluate() }
+                Task { @MainActor in await self?.sweep() }
             }
         } else if !held, let timer {
             timer.invalidate()
@@ -79,24 +175,38 @@ final class FreeMilkMonitor {
         }
     }
 
-    private func scheduleCheck() {
-        guard !checkScheduled else { return }
-        checkScheduled = true
+    /// Re-reads the held chats before evaluating, so a write the stream missed (during a rebuild,
+    /// say) is seen before the chat's age is judged.
+    private func sweep() async {
+        let assertions = await assertionSource?() ?? []
+        dirtyChats.formUnion(assertions.compactMap { FreeMilkHold.sessionID(fromKey: $0.key) })
+        scheduleEvaluate()
+    }
+
+    private func scheduleEvaluate() {
+        guard evaluationGate.request() else { return }
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(200))
-            guard let self, self.checkScheduled else { return }
-            self.checkScheduled = false
-            await self.evaluate()
+            guard let self else { return }
+            while true {
+                await self.evaluate()
+                guard self.evaluationGate.finishRun() else { break }
+            }
         }
     }
 
     private func evaluate() async {
-        syncWatches()
+        syncWatchTarget()
+        if let request = takeSessionRefresh() {
+            let update = await Task.detached(priority: .utility) {
+                FreeMilkSessionLoader.load(request)
+            }.value
+            apply(update)
+        }
         let assertions = await assertionSource?() ?? []
         let held = Set(assertions.map(\.key).filter(FreeMilkHold.isKey))
         let disabled = FileManager.default.fileExists(atPath: FreeMilkHold.disabledMarkerPath(homeRoot: home))
         let actions = policy.evaluate(
-            sessions: readSessions(),
+            sessions: Array(sessions.values),
             held: held,
             disabled: disabled,
             pid: freeMilkPID(),
@@ -105,11 +215,15 @@ final class FreeMilkMonitor {
         for action in actions {
             switch action {
             case let .acquire(session, assertion):
-                await onAcquire?(assertion)
-                log.info("FreeMilk working — acquiring '\(assertion.key, privacy: .public)' (stage=\(session.stage ?? "unknown", privacy: .public))")
-            case let .release(key):
-                await onRelease?(key)
-                log.info("FreeMilk idle — releasing '\(key, privacy: .public)'")
+                let accepted = await onAcquire?(assertion) ?? true
+                if accepted {
+                    log.info("FreeMilk working — acquiring '\(assertion.key, privacy: .public)' (stage=\(session.stage ?? "unknown", privacy: .public))")
+                } else {
+                    log.notice("FreeMilk working — acquire refused for '\(assertion.key, privacy: .public)' (stage=\(session.stage ?? "unknown", privacy: .public))")
+                }
+            case let .release(key, cause):
+                await onRelease?(key, cause)
+                log.info("FreeMilk releasing '\(key, privacy: .public)' (cause=\(cause.rawValue, privacy: .public))")
             case let .refresh(key):
                 await onRefresh?(key)
             }
@@ -120,117 +234,183 @@ final class FreeMilkMonitor {
         updateTimer(held: after.contains { FreeMilkHold.isKey($0.key) })
     }
 
-    private func readSessions() -> [FreeMilkSession] {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: chatsRoot) else { return [] }
-        var sessions: [FreeMilkSession] = []
-        for name in names {
-            let dir = "\(chatsRoot)/\(name)"
-            var isDirectory: ObjCBool = false
-            guard fm.fileExists(atPath: dir, isDirectory: &isDirectory), isDirectory.boolValue else { continue }
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: "\(dir)/resumable.json")),
-                  let session = FreeMilkSession.parse(data, id: name) else { continue }
-            sessions.append(session)
+    // MARK: - Session state
+
+    private func takeSessionRefresh() -> FreeMilkSessionRefresh? {
+        if needsFullRescan {
+            needsFullRescan = false
+            dirtyChats.removeAll()
+            return .full(chatsRoot: chatsRoot)
         }
-        return sessions
+        guard !dirtyChats.isEmpty else { return nil }
+        let ids = dirtyChats
+        dirtyChats.removeAll()
+        return .incremental(chatsRoot: chatsRoot, ids: ids)
     }
 
+    private func apply(_ update: FreeMilkSessionUpdate) {
+        if let full = update.full {
+            sessions = full
+        }
+        for (id, session) in update.changed {
+            sessions[id] = session
+        }
+        for id in update.removed {
+            sessions.removeValue(forKey: id)
+        }
+    }
+
+    /// The FreeMilk process PID, cached across evaluations; `kill(pid, 0)` verifies it is still
+    /// alive, and only a dead or missing cache triggers another process scan.
     private func freeMilkPID() -> pid_t {
-        ProcessResolver.runningProcesses().first {
-            AgentKind.forRunningProcess(name: $0.name, path: $0.path) == .freeMilk
-        }?.pid ?? -1
-    }
-
-    // MARK: - File watches
-
-    private func syncWatches() {
-        let fm = FileManager.default
-        // Watch the chats directory once FreeMilk has created it; before that, watch the FreeMilk
-        // support directory so its creation is noticed without polling.
-        let desiredRoot: String? = if fm.fileExists(atPath: chatsRoot) {
-            chatsRoot
-        } else if fm.fileExists(atPath: supportRoot) {
-            supportRoot
-        } else {
-            nil
-        }
-        if rootWatchPath != desiredRoot || rootWatch.map({ !isSameIdentity($0, path: desiredRoot ?? "") }) == true {
-            rootWatch?.source.cancel()
-            rootWatch = nil
-            rootWatchPath = nil
-            if let desiredRoot, let watch = makeWatch(path: desiredRoot) {
-                rootWatch = watch
-                rootWatchPath = desiredRoot
-            }
-        }
-
-        // Chat directories: a write event when `resumable.json` is created or removed.
-        let chatDirs = Set((try? fm.contentsOfDirectory(atPath: chatsRoot)) ?? []).filter { name in
-            var isDirectory: ObjCBool = false
-            return fm.fileExists(atPath: "\(chatsRoot)/\(name)", isDirectory: &isDirectory) && isDirectory.boolValue
-        }
-        for path in Array(dirWatches.keys) {
-            let name = (path as NSString).lastPathComponent
-            if !chatDirs.contains(name) || !isSameIdentity(dirWatches[path]!, path: path) {
-                dirWatches.removeValue(forKey: path)?.source.cancel()
-            }
-        }
-        for name in chatDirs {
-            let path = "\(chatsRoot)/\(name)"
-            if dirWatches[path] == nil, let watch = makeWatch(path: path) {
-                dirWatches[path] = watch
-            }
-        }
-
-        // `resumable.json` files: a write event for in-place updates, and the identity check
-        // re-arms the watch after an atomic replace.
-        var liveFiles: [String: (dev: dev_t, ino: ino_t)] = [:]
-        for name in chatDirs {
-            let path = "\(chatsRoot)/\(name)/resumable.json"
-            var info = stat()
-            guard stat(path, &info) == 0 else { continue }
-            liveFiles[path] = (info.st_dev, info.st_ino)
-        }
-        for path in Array(fileWatches.keys) {
-            guard let watch = fileWatches[path],
-                  let identity = liveFiles[path],
-                  identity.dev == watch.dev,
-                  identity.ino == watch.ino else {
-                fileWatches.removeValue(forKey: path)?.source.cancel()
-                continue
-            }
-        }
-        for path in liveFiles.keys where fileWatches[path] == nil {
-            if let watch = makeWatch(path: path) {
-                fileWatches[path] = watch
-            }
-        }
-    }
-
-    private func isSameIdentity(_ watch: WatchHandle, path: String) -> Bool {
-        var info = stat()
-        guard !path.isEmpty, stat(path, &info) == 0 else { return false }
-        return watch.dev == info.st_dev && watch.ino == info.st_ino
-    }
-
-    private func makeWatch(path: String) -> WatchHandle? {
-        let fd = open(path, O_EVTONLY)
-        guard fd >= 0 else { return nil }
-        var info = stat()
-        guard fstat(fd, &info) == 0 else {
-            close(fd)
-            return nil
-        }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .delete, .rename, .extend, .attrib],
-            queue: .main,
+        pidCache.currentPID(
+            alive: { kill($0, 0) == 0 || errno == EPERM },
+            scan: {
+                ProcessResolver.runningProcesses().first {
+                    AgentKind.forRunningProcess(name: $0.name, path: $0.path) == .freeMilk
+                }?.pid ?? -1
+            },
         )
-        source.setEventHandler { [weak self] in
-            Task { @MainActor in self?.scheduleCheck() }
+    }
+
+    // MARK: - FSEvents
+
+    private func desiredWatchTarget() -> FreeMilkWatchTarget? {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: chatsRoot) { return .chats(root: chatsRoot) }
+        if fm.fileExists(atPath: supportRoot) { return .support(root: supportRoot) }
+        if installedAppPaths.contains(where: { fm.fileExists(atPath: $0) }) {
+            guard fm.fileExists(atPath: applicationSupportRoot) else { return nil }
+            return .applicationSupport(root: applicationSupportRoot, waitingFor: supportRoot)
         }
-        source.setCancelHandler { close(fd) }
-        source.resume()
-        return WatchHandle(source: source, dev: info.st_dev, ino: info.st_ino)
+        let roots = applicationRoots
+        return roots.isEmpty ? nil : .appInstall(roots: roots)
+    }
+
+    private func syncWatchTarget() {
+        let desired = desiredWatchTarget()
+        let desiredPaths = desired?.watchPaths ?? []
+        let desiredIdentities = currentIdentities(for: desiredPaths)
+        let targetChanged = desired != watchTarget
+        let identitiesChanged = desiredIdentities != watchIdentity
+        guard targetChanged || identitiesChanged || streamNeedsRebuild else { return }
+        stopStream()
+        watchTarget = nil
+        watchIdentity = []
+        streamNeedsRebuild = false
+        needsFullRescan = true
+        dirtyChats.removeAll()
+        guard let desired else { return }
+        let paths = desired.watchPaths
+        guard !paths.isEmpty, let identities = desiredIdentities, startStream(paths: paths) else {
+            scheduleWatchRetry()
+            return
+        }
+        watchTarget = desired
+        watchIdentity = identities
+    }
+
+    private func currentIdentities(for paths: [String]) -> [WatchIdentity]? {
+        var identities: [WatchIdentity] = []
+        identities.reserveCapacity(paths.count)
+        for path in paths {
+            var info = stat()
+            guard stat(path, &info) == 0 else { return nil }
+            identities.append(WatchIdentity(path: path, dev: info.st_dev, ino: info.st_ino))
+        }
+        return identities
+    }
+
+    private func scheduleWatchRetry() {
+        guard !watchRetryScheduled else { return }
+        watchRetryScheduled = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self else { return }
+            self.watchRetryScheduled = false
+            self.scheduleEvaluate()
+        }
+    }
+
+    private func startStream(paths: [String]) -> Bool {
+        var context = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil,
+        )
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagFileEvents
+                | kFSEventStreamCreateFlagUseCFTypes
+                | kFSEventStreamCreateFlagWatchRoot
+                | kFSEventStreamCreateFlagNoDefer,
+        )
+        let callback: FSEventStreamCallback = { _, info, count, eventPaths, eventFlags, _ in
+            guard let info, count > 0 else { return }
+            let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] ?? []
+            var flags: [FSEventStreamEventFlags] = []
+            flags.reserveCapacity(count)
+            for index in 0 ..< count {
+                flags.append(eventFlags[index])
+            }
+            let monitor = Unmanaged<FreeMilkMonitor>.fromOpaque(info).takeUnretainedValue()
+            Task { @MainActor in
+                monitor.handle(paths: paths, flags: flags)
+            }
+        }
+        guard let stream = FSEventStreamCreate(
+            nil,
+            callback,
+            &context,
+            paths as CFArray,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            0.2,
+            flags,
+        ) else { return false }
+        FSEventStreamSetDispatchQueue(stream, .main)
+        guard FSEventStreamStart(stream) else {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            return false
+        }
+        self.stream = stream
+        return true
+    }
+
+    private func stopStream() {
+        guard let stream else { return }
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+        self.stream = nil
+    }
+
+    private static let disruptiveFlags =
+        FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)
+            | FSEventStreamEventFlags(kFSEventStreamEventFlagUserDropped)
+            | FSEventStreamEventFlags(kFSEventStreamEventFlagKernelDropped)
+            | FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged)
+            | FSEventStreamEventFlags(kFSEventStreamEventFlagEventIdsWrapped)
+
+    private func handle(paths: [String], flags: [FSEventStreamEventFlags]) {
+        guard let watchTarget else { return }
+        var events: [FreeMilkWatchRouter.Event] = []
+        events.reserveCapacity(paths.count)
+        for (index, path) in paths.enumerated() {
+            let eventFlags = index < flags.count ? flags[index] : 0
+            events.append(
+                FreeMilkWatchRouter.Event(
+                    path: path,
+                    isDisruptive: eventFlags & Self.disruptiveFlags != 0,
+                    isRootChanged: eventFlags & FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged) != 0,
+                ),
+            )
+        }
+        let outcome = FreeMilkWatchRouter.route(target: watchTarget, events: events)
+        if outcome.needsFullRescan { needsFullRescan = true }
+        if outcome.needsStreamRebuild { streamNeedsRebuild = true }
+        dirtyChats.formUnion(outcome.dirtyChats)
+        if outcome.changed { scheduleEvaluate() }
     }
 }
