@@ -47,6 +47,21 @@ struct FreeMilkHoldPolicyTests {
     }
 
     @Test
+    func `a working chat whose state file stopped changing is released and not reacquired`() {
+        var policy = FreeMilkHoldPolicy()
+        let abandoned = FreeMilkSession(id: "chat-a", isWorking: true, stage: "executingTools", modifiedAt: now)
+        let fresh = now.addingTimeInterval(FreeMilkSession.staleAfter - 1)
+        let stale = now.addingTimeInterval(FreeMilkSession.staleAfter)
+        let held: Set = ["free-milk:chat-a"]
+
+        #expect(labels(policy.evaluate(sessions: [abandoned], held: held, disabled: false, pid: 42, now: fresh))
+            == ["refresh:free-milk:chat-a"])
+        #expect(labels(policy.evaluate(sessions: [abandoned], held: held, disabled: false, pid: 42, now: stale))
+            == ["release:free-milk:chat-a:workComplete"])
+        #expect(policy.evaluate(sessions: [abandoned], held: [], disabled: false, pid: 42, now: stale).isEmpty)
+    }
+
+    @Test
     func `disabled tracking releases holds and acquires nothing`() {
         var policy = FreeMilkHoldPolicy()
         let held: Set = ["free-milk:chat-a"]
